@@ -122,12 +122,24 @@ class RepairExecutor:
     # -- steps --------------------------------------------------------------
 
     def _diagnose(self, job: RepairJob) -> Diagnosis:
-        # Placeholder: real implementation calls static analysis + minimal repro
+        """RHNS-ready diagnosis stub. Returns structured evidence the control plane can hash.
+
+        Next bind: call RHNS Reasoner with job.issue_or_alert + repo context.
+        """
+        evidence = {
+            "source": "scaffold",
+            "job_id": job.job_id,
+            "repo": job.repo,
+            "alert": job.issue_or_alert[:200],
+            "risk_class": job.risk_class,
+            "timestamp": time.time(),
+            "rhns_ready": True,
+        }
         return Diagnosis(
-            root_cause="placeholder — wire to RHNS / static analysis",
+            root_cause=f"scaffold diagnosis for {job.issue_or_alert[:80]}",
             affected_files=[],
-            confidence=0.0,
-            evidence={"source": "scaffold"},
+            confidence=0.15,
+            evidence=evidence,
         )
 
     def _policy_allows(self, job: RepairJob, diagnosis: Diagnosis) -> bool:
