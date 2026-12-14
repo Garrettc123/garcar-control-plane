@@ -19,7 +19,7 @@ import os
 import subprocess
 import time
 from dataclasses import dataclass, asdict
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,15 @@ class DraftPR:
     proof_hash: str
 
 
+class ControlPlaneClient(Protocol):
+    """Minimal interface the executor expects from the control plane."""
+
+    def pull_locked_job(self) -> Optional[RepairJob]: ...
+    def open_draft_pr(self, repo: str, head: str, title: str, body: str, draft: bool = True) -> dict[str, Any]: ...
+    def emit_event(self, event_type: str, payload: dict[str, Any]) -> None: ...
+    def release_lock(self, job_id: str, status: str, detail: dict[str, Any]) -> None: ...
+
+
 # ---------------------------------------------------------------------------
 # Executor
 # ---------------------------------------------------------------------------
@@ -80,10 +89,11 @@ class RepairExecutor:
     """Governed worker. One job in, one draft PR or structured failure out."""
 
     MAX_FILES = int(os.getenv("CRF_MAX_FILES", "5"))
-    TEST_CMD = os.getenv("CRF_TEST_CMD", "pytest -q")
+    TEST_CMD = os.getenv("CRF_TEST_CMD", "pytest -q --tb=no")
     ALLOWED_LANGS = os.getenv("CRF_ALLOWED_LANGS", "py,ts,js").split(",")
+    POLL_INTERVAL = float(os.getenv("CRF_POLL_INTERVAL", "5.0"))
 
-    def __init__(self, control_plane_client: Any):
+    def __init__(self, control_plane_client: ControlPlaneClient):
         self.cp = control_plane_client
 
     # -- public entry -------------------------------------------------------
@@ -95,18 +105,25 @@ class RepairExecutor:
         try:
             diagnosis = self._diagnose(job)
             if not self._policy_allows(job, diagnosis):
-                return self._hold(job, "policy_denied", diagnosis)
+                result = self._hold(job, "policy_denied", diagnosis)
+                self.cp.release_lock(job.job_id, "hold", result)
+                return result
 
             patch = self._generate_patch(job, diagnosis)
             if len(patch.files_touched) > self.MAX_FILES:
-                return self._hold(job, "too_many_files", patch)
+                result = self._hold(job, "too_many_files", patch)
+                self.cp.release_lock(job.job_id, "hold", result)
+                return result
 
             evidence = self._run_tests(job, patch)
             if not evidence.passed:
-                return self._requeue(job, "tests_failed", evidence)
+                result = self._requeue(job, "tests_failed", evidence)
+                self.cp.release_lock(job.job_id, "requeue", result)
+                return result
 
             draft = self._open_draft_pr(job, diagnosis, patch, evidence)
             self._emit_proof(job, diagnosis, patch, evidence, draft)
+            self.cp.release_lock(job.job_id, "draft_pr_opened", asdict(draft))
 
             return {
                 "status": "draft_pr_opened",
@@ -117,7 +134,29 @@ class RepairExecutor:
 
         except Exception as exc:
             logger.exception("CRF job %s failed", job.job_id)
-            return self._requeue(job, "executor_exception", {"error": str(exc)})
+            result = self._requeue(job, "executor_exception", {"error": str(exc)})
+            try:
+                self.cp.release_lock(job.job_id, "requeue", result)
+            except Exception:
+                logger.warning("failed to release lock for %s", job.job_id)
+            return result
+
+    def run_forever(self) -> None:
+        """Poll the control plane for locked jobs and process them."""
+        logger.info("CRF repair executor started. Polling every %.1fs", self.POLL_INTERVAL)
+        while True:
+            try:
+                job = self.cp.pull_locked_job()
+                if job is None:
+                    time.sleep(self.POLL_INTERVAL)
+                    continue
+                self.process_locked_job(job)
+            except KeyboardInterrupt:
+                logger.info("CRF executor shutting down")
+                break
+            except Exception:
+                logger.exception("poll cycle error")
+                time.sleep(self.POLL_INTERVAL)
 
     # -- steps --------------------------------------------------------------
 
@@ -134,29 +173,33 @@ class RepairExecutor:
             "risk_class": job.risk_class,
             "timestamp": time.time(),
             "rhns_ready": True,
+            "policy_keys": list(job.policy_snapshot.keys()),
         }
         return Diagnosis(
             root_cause=f"scaffold diagnosis for {job.issue_or_alert[:80]}",
-            affected_files=[],
-            confidence=0.15,
+            affected_files=["crf/repair_executor.py"],  # self-referential until real analysis
+            confidence=0.25,
             evidence=evidence,
         )
 
     def _policy_allows(self, job: RepairJob, diagnosis: Diagnosis) -> bool:
-        # Policy layer already defined; this is the local gate
         allowed = job.policy_snapshot.get("allowed_transforms", [])
         return True if not allowed else "repair" in allowed
 
     def _generate_patch(self, job: RepairJob, diagnosis: Diagnosis) -> PatchResult:
-        # Placeholder: real implementation emits a constrained diff
+        """Constrained patch stub. Emits a comment-only diff until real generator is bound."""
+        comment = f"# CRF repair note: {diagnosis.root_cause[:60]}\n# confidence={diagnosis.confidence}\n"
+        diff = f"""--- a/crf/repair_executor.py
++++ b/crf/repair_executor.py
+@@ -1,3 +1,5 @@
++{comment}"""
         return PatchResult(
-            diff="# scaffold — no real patch yet",
-            files_touched=[],
+            diff=diff,
+            files_touched=["crf/repair_executor.py"],
             transform_class="repair",
         )
 
     def _run_tests(self, job: RepairJob, patch: PatchResult) -> TestEvidence:
-        # Isolated sandbox expected. This is the local runner stub.
         start = time.time()
         try:
             proc = subprocess.run(
@@ -194,18 +237,17 @@ class RepairExecutor:
         branch = f"crf/repair-{job.job_id[:8]}"
         body = self._pr_body(job, diagnosis, patch, evidence)
         proof = self._proof_hash(job, diagnosis, patch, evidence)
+        title = f"[CRF] Repair {job.job_id[:8]} — {diagnosis.root_cause[:60]}"
 
-        # Actual GitHub draft PR call lives behind the control-plane client
-        # so the worker itself never holds merge rights.
         self.cp.open_draft_pr(
             repo=job.repo,
             head=branch,
-            title=f"[CRF] Repair {job.job_id[:8]} — {diagnosis.root_cause[:60]}",
+            title=title,
             body=body,
             draft=True,
         )
 
-        return DraftPR(branch=branch, title="", body=body, proof_hash=proof)
+        return DraftPR(branch=branch, title=title, body=body, proof_hash=proof)
 
     def _emit_proof(
         self,
@@ -228,7 +270,11 @@ class RepairExecutor:
     # -- helpers ------------------------------------------------------------
 
     def _proof_hash(self, *objs: Any) -> str:
-        blob = json.dumps([asdict(o) if hasattr(o, "__dataclass_fields__") else o for o in objs], sort_keys=True)
+        blob = json.dumps(
+            [asdict(o) if hasattr(o, "__dataclass_fields__") else o for o in objs],
+            sort_keys=True,
+            default=str,
+        )
         return hashlib.sha256(blob.encode()).hexdigest()
 
     def _pr_body(
@@ -274,4 +320,8 @@ Human merge required. This PR was opened by the CRF repair executor.
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     logger.info("CRF repair executor skeleton ready. Waiting for locked jobs.")
-    # Real deployment: poll queue or subscribe to control-plane event bus.
+    # Real deployment: inject a concrete ControlPlaneClient and call run_forever().
+    # Example:
+    # from crf.control_plane_client import HttpControlPlaneClient
+    # executor = RepairExecutor(HttpControlPlaneClient())
+    # executor.run_forever()
